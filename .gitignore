@@ -2,3 +2,8 @@
 *.[Zz][Ii][Pp]
 *.[Cc][Ss][Vv]
 
+# Ignore IDE, editor, and tool configuration directories
+.github/
+.venv/
+.vscode/
+
