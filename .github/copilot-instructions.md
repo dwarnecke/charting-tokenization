@@ -27,6 +27,14 @@ Requirements:
 - Do not include extended descriptions in the docstring.
 - Keep docstrings accurate and updated when code changes.
 
+## Terminal Usage
+
+Prefer running commands in the terminal over executing them inline in the chat.
+
+Requirements:
+- Always use the terminal to run scripts, install packages, execute git operations, and inspect files.
+- Only fall back to chat-side execution when a terminal is genuinely unavailable or cannot accomplish the task.
+
 ## Commenting Expectations
 
 Include plenty of comments that explain the reasoning behind implementation and design decisions.
