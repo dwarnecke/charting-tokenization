@@ -1,0 +1,4 @@
+# Ignore archive and CSV data files
+*.[Zz][Ii][Pp]
+*.[Cc][Ss][Vv]
+
