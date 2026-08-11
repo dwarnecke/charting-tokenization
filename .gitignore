@@ -1,6 +1,13 @@
-# Ignore archive and CSV data files
+# Ignore data files from their size
 *.[Zz][Ii][Pp]
 *.[Cc][Ss][Vv]
+*.[Jj][Ss][Oo][Nn]
+
+# Ignore Python bytecode and cache directories
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
 
 # Ignore IDE, editor, and tool configuration directories
 .github/

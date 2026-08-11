@@ -1,145 +1,103 @@
 __author__ = "Dylan Warnecke"
 __email__ = "dylan.warnecke@gmail.com"
 
-import argparse
-from dataclasses import dataclass
+import random
+import time
 from pathlib import Path
 
-import pandas as pd
+import torch
+from torch.optim import Adam
+from torch.utils.data import DataLoader
+
+from model.dataset import AdmissionDataset
+from model.model import Model
+from model.tokenizer import Tokenizer
+from model.trainer import Trainer
+from tables.note_events import NoteEvents
+from tokens.vocabulary import Vocabulary
+
+DATA_PATH = Path("data/NOTEEVENTS.csv")
+VOCAB_PATH = Path("vocabulary.json")
+
+ROWS = 5_000
+EVAL_FRAC = 0.10
+SEQ_LEN = 256
+BATCH_SIZE = 8
+DIM_MODEL = 128
+NUM_HEADS = 4
+NUM_LAYERS = 2
+LEARNING_RATE = 1e-4
+NUM_EPOCHS = 1
+SEED = 0
 
 
-@dataclass(frozen=True)
-class NoteCountSummary:
-    """Store counting outputs for the NOTEEVENTS dataset.
+class _AdmissionSubset:
+    """Lightweight admission_notes holder so AdmissionDataset can consume a pre-split dict."""
 
-    :param total_rows: Number of parsed CSV records.
-    :param unique_row_ids: Number of distinct values seen in the identifier column.
-    :param missing_row_id_rows: Number of records with a missing identifier.
-    """
+    def __init__(self, admission_notes: dict):
+        """Store a pre-split mapping of admission ID to note texts.
 
-    total_rows: int
-    unique_row_ids: int
-    missing_row_id_rows: int
-
-
-def resolve_noteevents_path(explicit_path: str | None = None) -> Path:
-    """Resolve the NOTEEVENTS CSV path.
-
-    :param explicit_path: Optional user-provided CSV path.
-    :return: Resolved filesystem path.
-    """
-
-    if explicit_path:
-        return Path(explicit_path).expanduser().resolve()
-    return (Path(__file__).resolve().parent / "data" / "NOTEEVENTS.csv").resolve()
-
-
-def count_separate_notes(
-    csv_path: Path,
-    note_id_column: str = "ROW_ID",
-    chunksize: int = 200_000,
-) -> NoteCountSummary:
-    """Count separate notes with pandas record parsing and identifier values.
-    
-    :param csv_path: Path to the NOTEEVENTS CSV file.
-    :param note_id_column: Column used as the note identifier.
-    :param chunksize: Number of rows per chunk for streaming-style processing.
-    :return: Summary with row and identifier counts.
-    """
-
-    if not csv_path.exists():
-        raise FileNotFoundError(f"CSV file not found: {csv_path}")
-
-    total_rows = 0
-    missing_row_id_rows = 0
-    unique_note_ids: set[str] = set()
-
-    # Header validation is done separately for clearer error messages before we
-    # begin the more expensive chunked pass through a multi-GB file.
-    header_frame = pd.read_csv(csv_path, nrows=0)
-    available_columns = list(header_frame.columns)
-    if note_id_column not in available_columns:
-        raise ValueError(
-            f"Expected identifier column '{note_id_column}' not found. "
-            f"Available columns: {available_columns}"
-        )
-
-    # Chunking limits peak memory while still letting pandas parse multiline CSV
-    # fields correctly according to quote rules.
-    for chunk in pd.read_csv(
-        csv_path,
-        usecols=[note_id_column],
-        dtype="string",
-        chunksize=chunksize,
-        keep_default_na=False,
-        na_filter=False,
-        low_memory=False,
-    ):
-        total_rows += len(chunk)
-        id_series = chunk[note_id_column].fillna("").str.strip()
-
-        present_ids = id_series[id_series != ""]
-        missing_row_id_rows += len(id_series) - len(present_ids)
-        unique_note_ids.update(present_ids.tolist())
-
-    return NoteCountSummary(
-        total_rows=total_rows,
-        unique_row_ids=len(unique_note_ids),
-        missing_row_id_rows=missing_row_id_rows,
-    )
-
-
-def build_argument_parser() -> argparse.ArgumentParser:
-    """Create CLI argument parser.
-
-    :return: Configured argument parser.
-    """
-
-    parser = argparse.ArgumentParser(
-        description="Count separate notes in NOTEEVENTS.csv via CSV record parsing."
-    )
-    parser.add_argument(
-        "--path",
-        default=None,
-        help="Optional path to NOTEEVENTS.csv (defaults to ./data/NOTEEVENTS.csv).",
-    )
-    parser.add_argument(
-        "--id-column",
-        default="ROW_ID",
-        help="Identifier column used to define a separate note (default: ROW_ID).",
-    )
-    parser.add_argument(
-        "--chunksize",
-        default=200_000,
-        type=int,
-        help="Rows to process per pandas chunk (default: 200000).",
-    )
-    return parser
-
-
-def main() -> int:
-    """Run the note-counting command-line workflow.
-
-    :return: Process exit code.
-    """
-
-    parser = build_argument_parser()
-    args = parser.parse_args()
-
-    csv_path = resolve_noteevents_path(args.path)
-    summary = count_separate_notes(
-        csv_path=csv_path,
-        note_id_column=args.id_column,
-        chunksize=args.chunksize,
-    )
-
-    # Showing both values is useful for quick sanity checks in large datasets.
-    print(f"CSV path: {csv_path}")
-    print(f"Total CSV records: {summary.total_rows}")
-    print(f"Unique {args.id_column} values (separate notes): {summary.unique_row_ids}")
-    print(f"Rows missing {args.id_column}: {summary.missing_row_id_rows}")
-    return 0
+        :param admission_notes: Mapping of HADM_ID to list of note texts
+        """
+        self.admission_notes = admission_notes
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    random.seed(SEED)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    t0 = time.perf_counter()
+    vocab = Vocabulary.load(VOCAB_PATH)
+    print(f"Loaded vocabulary ({len(vocab)} tokens) in {time.perf_counter()-t0:.1f}s")
+    tokenizer = Tokenizer(vocab)
+
+    t0 = time.perf_counter()
+    notes = NoteEvents(DATA_PATH, rows=ROWS)
+    print(f"Loaded {len(notes.data):,} notes in {time.perf_counter()-t0:.1f}s")
+
+    # Split whole admissions, not individual notes, so no admission leaks across train/eval
+    admission_notes = notes.admission_notes
+    hadm_ids = list(admission_notes.keys())
+    random.shuffle(hadm_ids)
+    num_eval = max(1, int(len(hadm_ids) * EVAL_FRAC))
+    eval_ids, train_ids = hadm_ids[:num_eval], hadm_ids[num_eval:]
+    train_notes = _AdmissionSubset(
+        {hadm_id: admission_notes[hadm_id] for hadm_id in train_ids}
+    )
+    eval_notes = _AdmissionSubset(
+        {hadm_id: admission_notes[hadm_id] for hadm_id in eval_ids}
+    )
+    print(f"Split {len(train_ids)} train / {len(eval_ids)} eval admissions")
+
+    t0 = time.perf_counter()
+    train_dataset = AdmissionDataset(train_notes, tokenizer, max_len=SEQ_LEN)
+    eval_dataset = AdmissionDataset(eval_notes, tokenizer, max_len=SEQ_LEN)
+    print(f"Tokenized admissions in {time.perf_counter()-t0:.1f}s")
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+        collate_fn=train_dataset.collate,
+    )
+    eval_loader = DataLoader(
+        eval_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        collate_fn=eval_dataset.collate,
+    )
+
+    model = Model(
+        tokenizer,
+        dim_model=DIM_MODEL,
+        num_heads=NUM_HEADS,
+        num_layers=NUM_LAYERS,
+        max_len=SEQ_LEN,
+    )
+    optimizer = Adam(model.parameters(), lr=LEARNING_RATE)
+    trainer = Trainer(model, tokenizer, train_loader, eval_loader, optimizer, device)
+
+    losses, _ = trainer.train(NUM_EPOCHS)
+
+    embeddings = trainer.embeddings()
+    print(f"Learned embedding matrix shape: {tuple(embeddings.shape)}")
